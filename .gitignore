@@ -1,0 +1,9 @@
+# Python
+.venv/
+__pycache__/
+*.pyc
+
+# Generated outputs
+results/
+*.duckdb
+*.duckdb.wal

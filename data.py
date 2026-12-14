@@ -1,7 +1,7 @@
 import numpy as np
 import pandas as pd
 
-FEATURES = ["temperature","humidity", "vibration", "pressure"]
+FEATURES = ["temperature", "vibration", "humidity", "pressure"]
 LABEL = "fault"
 
 def _readings(rng, n, temp_mean, vib_mean):

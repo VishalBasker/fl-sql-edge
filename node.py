@@ -1,12 +1,4 @@
-"""An edge node: one local DuckDB database plus a thin Python driver.
-
-Database role on the node:
-  * stores the sensor readings          (table `readings`)
-  * computes mergeable statistics       (SQL aggregate)
-  * presents normalized data            (SQL view `train_view`)
-  * computes every training gradient    (SQL aggregate)
-Python only holds the current weights and applies w <- w - lr * gradient.
-"""
+"""Edge node: its own DuckDB database; stores readings and trains with SQL."""
 import time
 
 import duckdb
@@ -27,9 +19,7 @@ class EdgeNode:
         self.con.unregister("incoming")
         self.n_rows = self.con.execute("SELECT COUNT(*) FROM readings").fetchall()[0][0]
 
-    # ---- Phase 1: federated preprocessing ---------------------------------
     def local_stats(self):
-        """(n, s, ss) per feature. Only these numbers leave the node."""
         row = self.con.execute(sqlgen.stats_query(self.features, "readings")).fetchall()[0]
         n, rest = row[0], row[1:]
         return {f: (n, rest[2 * i], rest[2 * i + 1]) for i, f in enumerate(self.features)}
@@ -38,14 +28,10 @@ class EdgeNode:
         self.norm = norm
         self.con.execute(sqlgen.normalized_view(self.features, self.label, norm))
 
-    # ---- Phase 3: local training ------------------------------------------
     def local_train(self, weights, steps, lr, sample_pct=None, seed=0):
-        """Run `steps` gradient-descent steps; every gradient comes from SQL."""
         w = np.array(weights, dtype=float)
         t0 = time.perf_counter()
         loss = None
-        # Block sampling needs enough blocks (DuckDB vectors of 2048 rows) to be
-        # representative; tiny tables fall back to row-level sampling.
         method = "system" if self.n_rows >= 10 * 2048 else "bernoulli"
         for s in range(steps):
             q = sqlgen.gradient_query(self.features, self.label, "train_view",
@@ -64,5 +50,4 @@ class EdgeNode:
 
 
 def transfer_ms(n_bytes, bandwidth_mbps=10.0, link_delay_ms=20.0):
-    """Simulated network time: fixed link delay + size / bandwidth."""
     return link_delay_ms + n_bytes * 8 / (bandwidth_mbps * 1e6) * 1000

@@ -1,13 +1,4 @@
-"""The central server: aggregation and bookkeeping, both done in its own DuckDB.
-
-Database role on the server:
-  * merges node statistics into global mean/std     (SQL GROUP BY)
-  * aggregates node updates with FedAvg             (SQL GROUP BY)
-  * versions every global model                     (table global_model)
-  * logs every node's contribution per round        (table node_round_log)
-  * evaluates models on the held-out test set       (SQL aggregate)
-The server never receives a raw reading.
-"""
+"""Central server: merges stats, runs FedAvg and keeps model history in DuckDB."""
 import duckdb
 import pandas as pd
 
@@ -18,11 +9,11 @@ CREATE TABLE IF NOT EXISTS node_stats (
     run_id VARCHAR, node_id INT, feature VARCHAR, n BIGINT, s DOUBLE, ss DOUBLE);
 CREATE TABLE IF NOT EXISTS global_norm (
     run_id VARCHAR, feature VARCHAR, mean DOUBLE, std DOUBLE);
-CREATE TABLE IF NOT EXISTS node_updates (          -- what each node sent
+CREATE TABLE IF NOT EXISTS node_updates (
     run_id VARCHAR, round INT, node_id INT, param_idx INT,
-    payload DOUBLE,                                -- n_k * w_k (masked if secure agg)
+    payload DOUBLE,
     n_rows BIGINT);
-CREATE TABLE IF NOT EXISTS global_model (          -- model version history
+CREATE TABLE IF NOT EXISTS global_model (
     run_id VARCHAR, round INT, param_idx INT, value DOUBLE);
 CREATE TABLE IF NOT EXISTS node_round_log (
     run_id VARCHAR, round INT, node_id INT, n_rows BIGINT, local_loss DOUBLE,
@@ -56,7 +47,6 @@ class Server:
                   "node_round_log", "round_log", "run_summary"]:
             self.con.execute(f"DELETE FROM {t} WHERE run_id = ?", [run_id])
 
-    # ---- Phase 1: merge statistics -----------------------------------------
     def merge_stats(self, run_id, stats_by_node):
         rows = [(run_id, nid, f, n, s, ss)
                 for nid, st in stats_by_node.items() for f, (n, s, ss) in st.items()]
@@ -73,14 +63,12 @@ class Server:
             "SELECT feature, mean, std FROM global_norm WHERE run_id = ?", [run_id]).fetchall()
         return {f: (m, s) for f, m, s in out}
 
-    # ---- Phase 3: FedAvg ---------------------------------------------------
     def receive_update(self, run_id, rnd, node_id, payload, n_rows):
         self._insert("node_updates", pd.DataFrame({
             "run_id": run_id, "round": rnd, "node_id": node_id,
             "param_idx": range(len(payload)), "payload": payload, "n_rows": n_rows}))
 
     def fedavg(self, run_id, rnd, node_ids):
-        """w_new = SUM(n_k * w_k) / SUM(n_k), one GROUP BY over the updates."""
         ids = ",".join(str(int(i)) for i in node_ids)
         self.con.execute(f"""
             INSERT INTO global_model
@@ -100,7 +88,6 @@ class Server:
             WHERE run_id = ? AND round = ? ORDER BY param_idx""", [run_id, rnd]).fetchall()
         return [r[0] for r in rows]
 
-    # ---- Phase 4: evaluation -----------------------------------------------
     def evaluate(self, weights, norm):
         q = sqlgen.eval_query(self.features, self.label, norm, "test_set")
         n, tp, fp, fn, correct = self.con.execute(

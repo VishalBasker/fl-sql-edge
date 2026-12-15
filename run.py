@@ -1,9 +1,4 @@
-"""Runs the full experiment suite and writes results to ./results.
-
-Usage:  python run.py
-Everything is also logged in results/server.duckdb, so any result can be
-re-queried with SQL afterwards (see README for example queries).
-"""
+"""Runs all experiments; saves the results table, CSVs and chart to ./results."""
 import os
 
 import matplotlib.pyplot as plt
@@ -97,8 +92,6 @@ def plot_convergence(server, path):
     for run_id, name, color in series:
         d = rounds[rounds.run_id == run_id].sort_values("round")
         ax.plot(d["round"], d["test_f1"], color=color, lw=2, label=name)
-    # The three curves converge on top of each other, so they share the legend
-    # instead of direct labels (which would collide).
     ax.axhline(node0, color="#9c9c9c", lw=1.5, ls="--",
                label="Node 0 trained alone")
     ax.annotate(f"Node 0 alone: F1 {node0:.2f}", (ROUNDS, node0), xytext=(-4, 8),

@@ -1,4 +1,4 @@
-"""Step 4 check: one server, 8 nodes, and one federated round done by hand."""
+"""Step 4 check: one federated round with the server, by hand."""
 import os
 
 import numpy as np
@@ -18,7 +18,6 @@ server = Server(make_test(), FEATURES, LABEL, db_path=DB)
 nodes = [EdgeNode(i, df, FEATURES, LABEL) for i, df in enumerate(dfs)]
 print(f"Server database: {DB}   Nodes: {len(nodes)}")
 
-# 1. Federated normalization: nodes send (n, s, ss), server merges with SQL
 norm = server.merge_stats(RUN, {n.id: n.local_stats() for n in nodes})
 pooled = pd.concat(dfs)
 print("\n1. GLOBAL MEAN / STD (server SQL)  vs  pandas on pooled raw data")
@@ -28,7 +27,6 @@ for f in FEATURES:
 for n in nodes:
     n.apply_normalization(norm)
 
-# 2. One federated round, by hand
 w_global = np.zeros(len(FEATURES) + 1)
 server.save_model(RUN, 0, w_global)
 acc, f1 = server.evaluate(w_global, norm)
@@ -45,7 +43,6 @@ print(f"\n   FedAvg (SQL GROUP BY) -> global weights {np.round(w_global, 3)}")
 acc, f1 = server.evaluate(w_global, norm)
 print(f"   ROUND 1: test accuracy {acc:.3f}, F1 {f1:.3f}")
 
-# 3. What the server's database now holds
 print("\n3. SERVER TABLES (rows)")
 for t in ["test_set", "node_stats", "global_norm", "node_updates", "global_model"]:
     print(f"  {t:<14} {server.con.execute(f'SELECT COUNT(*) FROM {t}').fetchall()[0][0]}")

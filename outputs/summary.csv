@@ -1,12 +1,12 @@
 run_id,description,acc,f1,node0_f1,total_bytes,sim_time_ms,node_compute_ms
-centralized,Centralized (all raw data shipped),0.902,0.708,0.708,56012000,10100.0,0.0
-local_only,"Local-only (no sharing), mean over nodes",0.881,0.522,0.001,0,1939.0,15508.0
-fedavg_noniid,"FedAvg, non-IID nodes",0.902,0.707,0.707,22208,4752.0,20232.0
-fedavg_iid,"FedAvg, IID nodes",0.902,0.708,0.708,22208,4399.0,18213.0
-secure_agg,FedAvg + secure aggregation (masking),0.902,0.707,0.707,22208,4244.0,17358.0
-dp_sigma0.05,"FedAvg + DP noise (clip 1.0, sigma 0.05)",0.901,0.705,0.705,22208,4336.0,18195.0
-dp_sigma0.2,"FedAvg + DP noise (clip 1.0, sigma 0.2)",0.902,0.704,0.704,22208,4351.0,18116.0
-sampled_20pct,"FedAvg, local training on 20% SQL sample",0.902,0.707,0.707,22208,3653.0,13807.0
-quant_8bit,"FedAvg, 8-bit quantized uploads",0.902,0.707,0.707,14768,3861.0,15734.0
-straggler_sync,"FedAvg, straggler, wait for all nodes",0.902,0.707,0.707,22208,46812.0,59598.0
-straggler_deadline,"FedAvg, straggler, deadline = 3x median",0.902,0.708,0.708,22208,11017.0,64496.0
+centralized,Centralized (all raw data shipped),0.902,0.708,0.708,56012000,8478.0,0.0
+local_only,"Local-only (no sharing), mean over nodes",0.881,0.522,0.001,0,974.0,7792.0
+fedavg_noniid,"FedAvg, non-IID nodes",0.902,0.707,0.707,22208,2633.0,8709.0
+fedavg_iid,"FedAvg, IID nodes",0.902,0.708,0.708,22208,2530.0,8230.0
+secure_agg,FedAvg + secure aggregation (masking),0.902,0.707,0.707,22208,2473.0,7714.0
+dp_sigma0.05,"FedAvg + DP noise (clip 1.0, sigma 0.05)",0.901,0.705,0.705,22208,2461.0,7684.0
+dp_sigma0.2,"FedAvg + DP noise (clip 1.0, sigma 0.2)",0.902,0.704,0.704,22208,2453.0,7675.0
+sampled_20pct,"FedAvg, local training on 20% SQL sample",0.902,0.707,0.707,22208,2185.0,5752.0
+quant_8bit,"FedAvg, 8-bit quantized uploads",0.902,0.707,0.707,14768,2463.0,7694.0
+straggler_sync,"FedAvg, straggler, wait for all nodes",0.902,0.707,0.707,22208,22989.0,28233.0
+straggler_deadline,"FedAvg, straggler, deadline = 3x median",0.902,0.708,0.708,22208,6838.0,28149.0

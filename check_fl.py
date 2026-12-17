@@ -1,4 +1,4 @@
-"""Step 6 check: short federated run plus both baselines."""
+"""Step 6 check: short federated run plus both baselines"""
 import os
 
 import numpy as np

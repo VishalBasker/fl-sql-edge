@@ -1,0 +1,760 @@
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[margin=1in]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage{microtype}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{array}
+\usepackage{float}
+\usepackage{caption}
+\usepackage{xcolor}
+\usepackage{listings}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,shapes.geometric,fit}
+\usepackage[hidelinks]{hyperref}
+
+\captionsetup{font=small,labelfont=bf}
+\setlength{\parskip}{4pt}
+\graphicspath{{figures/}}
+
+\definecolor{codebg}{HTML}{F5F7F9}
+\definecolor{kw}{HTML}{1D4E89}
+\definecolor{cm}{HTML}{6B7280}
+\lstdefinestyle{sql}{
+  language=SQL, basicstyle=\ttfamily\footnotesize, keywordstyle=\color{kw}\bfseries,
+  backgroundcolor=\color{codebg}, frame=single, rulecolor=\color{codebg},
+  breaklines=true, columns=fullflexible, xleftmargin=4pt, xrightmargin=4pt,
+  morekeywords={WITH,VIEW,REPLACE,USING,SAMPLE,LN,EXP,GREATEST,POWER,SQRT,IF,EXISTS,DOUBLE,BIGINT,VARCHAR,BOOLEAN},
+  showstringspaces=false}
+\lstdefinestyle{py}{
+  language=Python, basicstyle=\ttfamily\footnotesize, keywordstyle=\color{kw}\bfseries,
+  backgroundcolor=\color{codebg}, frame=single, rulecolor=\color{codebg},
+  breaklines=true, columns=fullflexible, xleftmargin=4pt, xrightmargin=4pt,
+  showstringspaces=false}
+
+\title{\textbf{In-Database Federated Learning at the Edge}\\[4pt]
+\large Training Shared Models with SQL Across Distributed Sensor Nodes}
+\author{Vishal}
+\date{December 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Sensor networks produce large volumes of data at many sites, but collecting that data centrally to train a predictive model is costly, slow and a privacy risk. Federated learning (FL) avoids moving raw data by having each site train locally and share only model parameters. Standard FL implementations, however, export each site's data out of its database into an ML framework. This project builds an FL system in which the computation itself runs \emph{inside the database}: every edge node stores its readings in its own DuckDB database and computes each training gradient as a single SQL aggregate query, while the central server merges statistics and performs Federated Averaging (FedAvg) as SQL \texttt{GROUP BY} queries and keeps a full model version history in relational tables. The system addresses three constraints: privacy (differential-privacy noise and secure aggregation by pairwise masking), latency (deadline-based rounds that drop stragglers) and computational cost (SQL block sampling and 8-bit quantization). On a synthetic predictive-maintenance workload with eight non-IID nodes and 1.4 million training rows, the federated model reaches an F1 score of 0.707 against 0.708 for centralized training while shipping 22\,KB instead of 56\,MB (about 2{,}500$\times$ less). A data-poor node that scores F1 0.001 when training alone reaches 0.707 through federation. Secure aggregation leaves the model unchanged, block sampling cuts node compute by 34\%, and a deadline makes rounds 3.4$\times$ faster in the presence of a slow node, all without measurable accuracy loss.
+\end{abstract}
+
+\section{Introduction}
+
+Industrial sites increasingly instrument their machines with sensors that record temperature, vibration and other signals continuously. A common use of this data is \emph{predictive maintenance}: predicting that a machine is about to fail so it can be repaired before it breaks down. A good fault-prediction model needs varied training data, which no single site has on its own. A site whose machines rarely fail, for example, has almost no examples of what a failure looks like.
+
+The conventional answer is to ship every site's raw data to a central server and train one model there. This creates three problems, which form the constraints of this project:
+
+\begin{itemize}
+  \item \textbf{Privacy.} Raw operational data leaves the site, where it can leak or be misused, and some sites are not permitted to share it at all.
+  \item \textbf{Latency.} Moving large volumes of data takes time, so the model is updated slowly.
+  \item \textbf{Computational cost.} Bandwidth, central storage and central processing all grow with the total data volume.
+\end{itemize}
+
+\emph{Federated learning} \cite{mcmahan2017} reverses the direction of movement: instead of bringing the data to the model, the model is sent to the data. Each site trains a shared model on its own data and returns only the updated model parameters, which the server averages into a better global model and sends back. Raw data never leaves a site, yet every site benefits from the experience of all the others.
+
+Edge data, however, usually lives in a local database, and typical FL frameworks assume the data is first exported into an ML library. This project asks whether the database itself can do the work. Its central idea is:
+
+\begin{quote}
+\emph{Keep each site's data in its database and run the federated training computation there, as SQL, with the server's aggregation and bookkeeping also expressed in SQL.}
+\end{quote}
+
+\paragraph{Contributions.} This project does not propose a new FL algorithm. Its contributions are:
+\begin{enumerate}
+  \item A working FL system in which local training (gradient computation), federated preprocessing and model aggregation (FedAvg) are all executed as SQL queries in DuckDB databases at the nodes and the server.
+  \item A relational schema at the server that records every node update, every model version and every round, so the entire federated process can be audited and analysed with SQL.
+  \item Implementations of mitigations for the three constraints: differential-privacy noise and secure aggregation for privacy, deadline-based rounds for latency, and SQL block sampling and quantization for cost.
+  \item An evaluation of accuracy, communication, knowledge transfer, privacy cost, compute cost and latency against centralized and local-only baselines.
+\end{enumerate}
+
+\paragraph{Report structure.} Section~\ref{sec:background} reviews the background. Section~\ref{sec:problem} states the problem and research questions. Section~\ref{sec:design} presents the system design and database schema, and Section~\ref{sec:impl} the implementation. Section~\ref{sec:setup} describes the experimental setup, Section~\ref{sec:results} the results, and Section~\ref{sec:discussion} discusses trade-offs, limitations and future work. Appendix~\ref{app:screens} contains the output of every verification step.
+
+\section{Background}
+\label{sec:background}
+
+\subsection{Federated learning and FedAvg}
+
+In federated learning, $K$ clients (here, \emph{edge nodes}) each hold a private dataset, and a server coordinates the training of one shared model without seeing that data \cite{mcmahan2017,kairouz2021}. Training proceeds in \emph{rounds}. In each round the server broadcasts the current global weights $\mathbf{w}$; each node $k$ trains locally for a few steps starting from $\mathbf{w}$, producing $\mathbf{w}_k$; the nodes send $\mathbf{w}_k$ back; and the server combines them. The standard combination rule, Federated Averaging (FedAvg) \cite{mcmahan2017}, is a weighted average in which nodes with more data have more influence:
+\begin{equation}
+  \mathbf{w}_{\text{new}} = \frac{\sum_{k} n_k \, \mathbf{w}_k}{\sum_{k} n_k},
+  \label{eq:fedavg}
+\end{equation}
+where $n_k$ is the number of training rows at node $k$. Knowledge moves between nodes through this average: a pattern learned at one node enters the global model and reaches every other node in the next broadcast.
+
+\subsection{Non-IID data}
+
+Data is \emph{IID} (independent and identically distributed) across nodes when every node's data follows the same distribution. In practice sites differ: machines in different environments produce different readings and fail at different rates. Such \emph{non-IID} data causes local models to drift in different directions, which can slow or degrade federated training \cite{zhao2018,li2020}. FL systems are therefore usually evaluated on both IID and non-IID partitions.
+
+\subsection{Machine learning inside databases}
+
+Training models inside a database management system avoids exporting data and reuses the database's efficient scanning and aggregation. Bismarck \cite{feng2012} showed that gradient-based training of many models can be written as database aggregates, and MADlib \cite{hellerstein2012} provides in-database analytics and ML through SQL. This project applies the same principle to federated learning, using DuckDB \cite{raasveldt2019}, an embedded analytical database suited to running on edge hardware.
+
+\subsection{Privacy in federated learning}
+
+Sharing only model parameters does not guarantee privacy: updates can still leak information about the training data, for example through model-inversion and membership-inference attacks \cite{kairouz2021}. Two standard defences are used here.
+
+\textbf{Differential privacy (DP)} \cite{dwork2014} limits how much any single contribution can affect what is released. In client-level DP for FL \cite{geyer2017,abadi2016}, each node's update is clipped to a maximum norm and Gaussian noise is added, trading some accuracy for privacy.
+
+\textbf{Secure aggregation} \cite{bonawitz2017} lets the server learn only the \emph{sum} of the nodes' updates and never any individual update. In its basic form, each pair of nodes shares a random mask that one adds and the other subtracts, so all masks cancel in the sum.
+
+\subsection{Communication efficiency and stragglers}
+
+Communication is often the bottleneck in FL \cite{konecny2016}. Quantizing updates to fewer bits reduces the bytes per round. In synchronous FL, every round waits for the slowest node (a \emph{straggler}); deadline-based rounds and partial participation reduce this waiting at the risk of losing some nodes' contributions \cite{kairouz2021}.
+
+\section{Problem Statement and Research Questions}
+\label{sec:problem}
+
+\subsection{Evolution of the project}
+
+The project began as \emph{Edge Pushdown Approximate Queries}, in which edge nodes ship compact summaries (samples or sketches) instead of raw rows so that a coordinator can answer aggregate queries approximately. Following feedback, the direction was extended to federated learning between sensor nodes and a central server, with the database and SQL as the main focus and with privacy, latency and computational cost as explicit constraints. The underlying principle is unchanged: \emph{push the computation to where the data lives and ship something compact}. The earlier ideas survive in two places: nodes send mergeable summaries (counts, sums and sums of squares) for federated normalization, and nodes can train on a SQL sample of their data.
+
+\subsection{Problem definition}
+
+Given $K$ edge nodes, each storing its own labelled sensor readings in a local database, and one central server:
+
+\begin{quote}
+Train a shared fault-prediction model with federated learning, where each node's local training is computed as SQL queries inside its own database and only model parameters are exchanged with the server, whose aggregation and bookkeeping also run as SQL. Evaluate how closely the federated model matches a centrally trained model, how much communication it saves, how well knowledge transfers to data-poor nodes, and what privacy, latency and computational-cost mitigations cost in accuracy.
+\end{quote}
+
+\subsection{Research questions}
+
+\begin{description}
+  \item[RQ1 Accuracy.] How close does SQL-based federated training get to a centrally trained model on the same data?
+  \item[RQ2 Communication.] How many bytes does FL ship compared with sending all raw data to the server?
+  \item[RQ3 Knowledge transfer.] Does a node with very few examples of faults perform better with the federated model than with a model trained only on its own data?
+  \item[RQ4 Heterogeneity.] How does training behave on non-IID nodes compared with IID nodes?
+  \item[RQ5 Privacy.] What accuracy do secure aggregation and differential privacy cost?
+  \item[RQ6 Computational cost.] How much node compute does training on a SQL sample save, and at what accuracy cost?
+  \item[RQ7 Latency.] How much does a deadline that drops slow nodes shorten rounds, and does accuracy suffer?
+\end{description}
+
+\section{System Design}
+\label{sec:design}
+
+\subsection{Architecture}
+
+Figure~\ref{fig:arch} shows the architecture. Every node is an independent process-level object with its own DuckDB database, which holds its readings and runs all of its computation. The server has a separate DuckDB database that stores only summaries, model parameters and logs. No component ever accesses another node's database.
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[
+  box/.style={draw, rounded corners=3pt, thick, align=center, font=\small, inner sep=6pt, fill=white},
+  db/.style={cylinder, shape border rotate=90, draw, aspect=0.25, minimum width=1.2cm, minimum height=0.9cm, font=\scriptsize, align=center, fill=blue!6},
+  arr/.style={-{Stealth[length=2.2mm]}, thick},
+  lab/.style={font=\scriptsize, align=center, fill=white, inner sep=1.5pt}]
+  \node[box, minimum width=11.4cm, minimum height=1.9cm] (srv) {};
+  \node[font=\small\bfseries, anchor=north west] at (srv.north west) {Central server};
+  \node[db] (sdb) at ([xshift=-3.6cm,yshift=-0.2cm]srv.center) {server\\DB};
+  \node[font=\scriptsize, align=left, anchor=west] at ([xshift=-2.6cm,yshift=-0.15cm]srv.center)
+    {SQL \texttt{GROUP BY}: global mean/std from $(n,s,ss)$\\
+     SQL \texttt{GROUP BY}: FedAvg $\;\sum n_k\mathbf{w}_k / \sum n_k$\\
+     Tables: model versions, node updates, round logs};
+  \foreach \i/\x/\name in {0/-4.4/Node 0, 1/0/Node 1, 2/4.4/Node $K$} {
+    \node[box, minimum width=3.8cm, minimum height=2.2cm] (n\i) at (\x,-4.4) {};
+    \node[font=\small\bfseries, anchor=north] at (n\i.north) {\name};
+    \node[db] (d\i) at ([xshift=-1.05cm,yshift=-0.25cm]n\i.center) {local\\DB};
+    \node[font=\scriptsize, align=left, anchor=west] at ([xshift=-0.35cm,yshift=-0.25cm]n\i.center) {readings\\SQL view\\SQL gradient};
+  }
+  \node[font=\Large] at (2.2,-4.4) {$\cdots$};
+  \foreach \i in {0,1,2} {
+    \draw[arr] ([xshift=-0.55cm]n\i.north) -- ([xshift=-0.55cm]n\i.north |- srv.south);
+    \draw[arr] ([xshift=0.55cm]n\i.north |- srv.south) -- ([xshift=0.55cm]n\i.north);
+  }
+  \node[lab] at (-5.0,-2.2) {$n_k\mathbf{w}_k,\,n_k$};
+  \node[lab] at (-3.85,-2.75) {$\mathbf{w}$};
+  \node[lab, text=black!65] at (6.95,-2.45) {raw rows\\never leave};
+\end{tikzpicture}
+\caption{System architecture. Each node trains inside its own database and uploads only $n_k\mathbf{w}_k$ and $n_k$; the server aggregates with SQL and broadcasts the new global weights $\mathbf{w}$.}
+\label{fig:arch}
+\end{figure}
+
+\subsection{Model}
+
+The model is logistic regression, which predicts the probability of a fault from the $d=4$ sensor features $\mathbf{x}$:
+\begin{equation}
+  p(\text{fault}\mid\mathbf{x}) = \sigma\!\left(w_0 + \textstyle\sum_{j=1}^{d} w_j x_j\right), \qquad \sigma(z) = \frac{1}{1+e^{-z}}.
+\end{equation}
+The model is therefore five numbers $\mathbf{w} = (w_0, \dots, w_4)$, and these five numbers are all that FL needs to transmit. It is trained by minimizing the log loss
+\begin{equation}
+  L(\mathbf{w}) = -\frac{1}{n}\sum_{i=1}^{n} \big[y_i \ln p_i + (1-y_i)\ln(1-p_i)\big],
+\end{equation}
+whose gradient has the simple form
+\begin{equation}
+  \frac{\partial L}{\partial w_j} = \frac{1}{n}\sum_{i=1}^{n} (p_i - y_i)\, x_{ij}, \qquad x_{i0} = 1.
+  \label{eq:grad}
+\end{equation}
+Equation~\eqref{eq:grad} is an \emph{average over rows}, that is, an SQL \texttt{AVG} aggregate. This is what allows each training step to run as a single query. The weights are then updated by gradient descent, $\mathbf{w} \leftarrow \mathbf{w} - \eta\nabla L$, with learning rate $\eta$.
+
+Logistic regression was chosen deliberately: its gradient is a plain aggregate, it is interpretable (each weight shows how much a sensor matters), and the federated mechanics are identical for larger models.
+
+\subsection{Federated normalization from mergeable statistics}
+
+The features have very different scales (temperature around 70, vibration around 2.5), so each feature is normalized as $(x-\mu)/\sigma$. All nodes must use the \emph{global} mean and standard deviation, but no party holds all the data. Each node therefore sends, per feature, only its count $n$, sum $s=\sum x$ and sum of squares $ss=\sum x^2$. These are \emph{mergeable}: they add up across nodes, and the server recovers the exact global values:
+\begin{equation}
+  \mu = \frac{\sum_k s_k}{\sum_k n_k}, \qquad
+  \sigma = \sqrt{\frac{\sum_k ss_k}{\sum_k n_k} - \mu^2}.
+  \label{eq:norm}
+\end{equation}
+Means and standard deviations themselves are not mergeable when nodes have different sizes, which is why the sums are sent instead.
+
+\subsection{One federated round}
+
+\begin{enumerate}
+  \item The server broadcasts the current global weights $\mathbf{w}$.
+  \item Each node runs $E$ local gradient-descent steps from $\mathbf{w}$; each step is one SQL aggregate query over its normalized data, producing $\mathbf{w}_k$.
+  \item Optionally, the node applies DP noise, quantization or a secure-aggregation mask.
+  \item Each node uploads $n_k\mathbf{w}_k$ and $n_k$. Pre-multiplying by $n_k$ turns FedAvg~\eqref{eq:fedavg} into a pure sum, which both simplifies the SQL and makes secure aggregation possible.
+  \item Optionally, the server excludes nodes that missed the round deadline.
+  \item The server computes FedAvg with one SQL \texttt{GROUP BY}, stores the result as a new model version and evaluates it.
+\end{enumerate}
+
+\subsection{Server database schema}
+
+Table~\ref{tab:schema} lists the server's tables. Two design decisions are central. First, every table carries a \texttt{run\_id}, so all eleven experiments live in one database and are compared with ordinary SQL. Second, model parameters are stored in \emph{long format}, one row per parameter (\texttt{param\_idx} 0 is the bias, 1 is temperature, and so on), rather than one column per weight. This makes FedAvg a single \texttt{GROUP BY param\_idx} and lets the same schema serve any number of features.
+
+\begin{table}[H]
+\centering
+\small
+\begin{tabularx}{\textwidth}{@{}l X X@{}}
+\toprule
+\textbf{Table} & \textbf{One row is} & \textbf{Purpose} \\
+\midrule
+\texttt{node\_stats} & one node's $(n, s, ss)$ for one feature & input to federated normalization \\
+\texttt{global\_norm} & global mean and std for one feature & output of normalization, sent to nodes \\
+\texttt{node\_updates} & one parameter sent by one node in one round & input to FedAvg (\texttt{payload} $=n_k w_{k,j}$) \\
+\texttt{global\_model} & one global parameter in one round & complete model version history \\
+\texttt{node\_round\_log} & one node's activity in one round & compute time, bytes, loss, inclusion \\
+\texttt{round\_log} & one round's outcome & accuracy and F1 per round \\
+\texttt{run\_summary} & one experiment's final result & comparison across experiments \\
+\texttt{test\_set} & one held-out test reading & evaluation \\
+\bottomrule
+\end{tabularx}
+\caption{Server database schema. All tables except \texttt{test\_set} are keyed by \texttt{run\_id}.}
+\label{tab:schema}
+\end{table}
+
+After the full experiment suite, the server database held 10{,}650 rows in \texttt{node\_updates}, 1{,}395 model-version rows in \texttt{global\_model} and 2{,}160 rows in \texttt{node\_round\_log}, recording every step of every federated run.
+
+\section{Implementation}
+\label{sec:impl}
+
+The system is written in Python with DuckDB, NumPy, pandas and Matplotlib, in seven modules (Table~\ref{tab:modules}). Each module has a matching verification script whose output is reproduced in Appendix~\ref{app:screens}. All randomness is seeded, so every run is reproducible.
+
+\begin{table}[H]
+\centering
+\small
+\begin{tabularx}{\textwidth}{@{}l X@{}}
+\toprule
+\textbf{Module} & \textbf{Role} \\
+\midrule
+\texttt{data.py} & synthetic sensor data: non-IID nodes, an IID reshuffle and a test set \\
+\texttt{sqlgen.py} & generates the SQL for statistics, normalization, gradients and evaluation \\
+\texttt{node.py} & edge node: its own DuckDB database; stores readings and trains with SQL \\
+\texttt{server.py} & central server: merges statistics, runs FedAvg, keeps model history \\
+\texttt{privacy.py} & DP noise, secure-aggregation masks, quantization \\
+\texttt{fl.py} & federated training loop plus centralized and local-only baselines \\
+\texttt{run.py} & runs all experiments and writes the results table, CSVs and chart \\
+\bottomrule
+\end{tabularx}
+\caption{Implementation modules.}
+\label{tab:modules}
+\end{table}
+
+\subsection{Data generation}
+
+Each reading has four features and a binary \texttt{fault} label. Temperature and vibration are drawn from normal distributions centred on the node's operating point; humidity and pressure are drawn identically for all nodes. Faults follow a known ground-truth rule,
+\begin{equation}
+  z = -3 + 0.12(T-70) + 1.5(V-2.5) + 0.01(H-50), \qquad \text{fault} \sim \text{Bernoulli}(\sigma(z)),
+\end{equation}
+so hot, strongly vibrating machines fault more often, humidity has a small effect and \emph{pressure has no effect at all}. Because the true rule is known, the trained model can be checked: a correct model must assign large weights to temperature and vibration, a small weight to humidity and a near-zero weight to pressure.
+
+The eight nodes form a non-IID partition (Table~\ref{tab:nodes}): nodes 1--7 run at evenly spaced operating points from cool to hot, and node 0 is a deliberately small, cold, calm machine that almost never faults. Node 0 is the knowledge-transfer test case. An IID partition is produced from the same rows by pooling, shuffling and redealing them in the same node sizes, so the two partitions differ only in how the data is distributed. A separate test set of 20{,}000 readings spans all regimes and is never used for training.
+
+\begin{table}[H]
+\centering
+\small
+\begin{tabular}{@{}rrrrr@{}}
+\toprule
+\textbf{Node} & \textbf{Rows (check / full run)} & \textbf{Mean temp.} & \textbf{Mean vib.} & \textbf{Fault rate} \\
+\midrule
+0 & 300 / 300 & 49.6 & 1.22 & 0.007 \\
+1 & 5{,}000 / 200{,}000 & 59.3 & 1.80 & 0.019 \\
+2 & 5{,}000 / 200{,}000 & 63.6 & 2.07 & 0.039 \\
+3 & 5{,}000 / 200{,}000 & 67.9 & 2.37 & 0.078 \\
+4 & 5{,}000 / 200{,}000 & 72.1 & 2.64 & 0.167 \\
+5 & 5{,}000 / 200{,}000 & 76.3 & 2.92 & 0.245 \\
+6 & 5{,}000 / 200{,}000 & 80.8 & 3.20 & 0.393 \\
+7 & 5{,}000 / 200{,}000 & 85.3 & 3.49 & 0.555 \\
+\bottomrule
+\end{tabular}
+\caption{Non-IID node partition (statistics from the 5{,}000-row verification data). In the IID partition every node's fault rate is about 0.21; the test set's fault rate is 0.179.}
+\label{tab:nodes}
+\end{table}
+
+\subsection{SQL generation}
+
+\texttt{sqlgen.py} builds every query as text from the list of feature names, so a new dataset requires no hand-written SQL. Model weights are bound as query parameters (\texttt{\$w0}, \dots, \texttt{\$w4}), so the same query text is reused at every step.
+
+\paragraph{Statistics.} One aggregate returns the nine mergeable numbers needed for Equation~\eqref{eq:norm}:
+\par\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}[style=sql]
+SELECT COUNT(*) AS n,
+       SUM(temperature) AS s_temperature, SUM(temperature * temperature) AS ss_temperature,
+       SUM(vibration)   AS s_vibration,   SUM(vibration * vibration)     AS ss_vibration,
+       ...
+FROM readings
+\end{lstlisting}
+\end{minipage}\par
+
+\paragraph{Normalization view.} Normalization is a view, so the data is rescaled on the fly and never duplicated:
+\par\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}[style=sql]
+CREATE OR REPLACE VIEW train_view AS
+SELECT (temperature - 72.129) / 13.167 AS temperature,
+       (vibration   - 2.643)  / 0.981  AS vibration, ..., fault
+FROM readings
+\end{lstlisting}
+\end{minipage}\par
+
+\paragraph{Gradient step.} One training step is one query (Listing~\ref{lst:grad}). A common table expression computes each row's predicted probability with the sigmoid; the outer aggregate computes Equation~\eqref{eq:grad} for every weight and the log loss. Only these seven numbers leave the database. Python then applies the update $\mathbf{w} \leftarrow \mathbf{w} - \eta\nabla L$ to five numbers, which is the only arithmetic performed outside SQL.
+
+\par\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}[style=sql, caption={Generated SQL for one gradient-descent step.}, label={lst:grad}, captionpos=b]
+WITH scored AS (
+    SELECT *, 1 / (1 + EXP(-($w0 + $w1 * temperature + $w2 * vibration
+                             + $w3 * humidity + $w4 * pressure))) AS p
+    FROM train_view
+)
+SELECT COUNT(*) AS n,
+       AVG(p - fault) AS g0, AVG((p - fault) * temperature) AS g1,
+       AVG((p - fault) * vibration) AS g2, AVG((p - fault) * humidity) AS g3,
+       AVG((p - fault) * pressure) AS g4,
+       AVG(-(fault * LN(GREATEST(p, 1e-12))
+             + (1 - fault) * LN(GREATEST(1 - p, 1e-12)))) AS loss
+FROM scored
+\end{lstlisting}
+\end{minipage}\par
+
+For the computational-cost experiment, the query's source can be sampled with \texttt{USING SAMPLE 20\% (system, seed)}. \emph{System} sampling selects whole storage blocks (DuckDB vectors of 2{,}048 rows) and so genuinely skips work, whereas \emph{Bernoulli} sampling decides per row and must still read every row. This difference was measured during development: Bernoulli sampling saved no time at all. Because block sampling needs enough blocks to be representative, tables smaller than ten blocks fall back to Bernoulli sampling; the setup check shows why, since a 20\% block sample of a 10{,}000-row table returned zero rows.
+
+\paragraph{Evaluation.} The model is graded with \texttt{CASE WHEN} expressions that build the confusion matrix (true positives, false positives, false negatives and correct predictions) in one pass over the test set. Raw test features are normalized inline inside the score expression.
+
+\subsection{Edge node}
+
+An \texttt{EdgeNode} opens its own DuckDB connection, loads its data into a \texttt{readings} table, and exposes three operations: \texttt{local\_stats()} runs the statistics query; \texttt{apply\_normalization()} creates the view from the global values returned by the server; and \texttt{local\_train()} runs the gradient query $E$ times, timing the computation for the cost experiments:
+
+\par\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}[style=py]
+for s in range(steps):
+    q = sqlgen.gradient_query(self.features, self.label, "train_view",
+                              sample_pct, seed=seed * 1000 + s, sample_method=method)
+    row = self.con.execute(q, {f"w{i}": float(v) for i, v in enumerate(w)}).fetchall()[0]
+    n, grad, loss = row[0], np.array(row[1:-1], dtype=float), row[-1]
+    w -= lr * grad
+\end{lstlisting}
+\end{minipage}\par
+
+Each node also has a simulated network link (10\,Mbps bandwidth and 20\,ms delay by default), giving a transfer time of $t = \text{delay} + 8b/\text{bandwidth}$ for $b$ bytes.
+
+\subsection{Server}
+
+The server creates the schema of Table~\ref{tab:schema}. Federated normalization stores every node's statistics and computes Equation~\eqref{eq:norm} in SQL:
+\par\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}[style=sql]
+INSERT INTO global_norm
+SELECT run_id, feature,
+       SUM(s) / SUM(n)                                    AS mean,
+       SQRT(SUM(ss) / SUM(n) - POWER(SUM(s) / SUM(n), 2)) AS std
+FROM node_stats WHERE run_id = ?
+GROUP BY run_id, feature
+\end{lstlisting}
+\end{minipage}\par
+FedAvg (Equation~\ref{eq:fedavg}) is a single grouped aggregate that inserts the new model version directly into the history table; the \texttt{node\_id IN (...)} filter restricts it to the nodes included in the round:
+\par\noindent\begin{minipage}{\linewidth}
+\begin{lstlisting}[style=sql]
+INSERT INTO global_model
+SELECT run_id, round, param_idx, SUM(payload) / SUM(n_rows)
+FROM node_updates
+WHERE run_id = ? AND round = ? AND node_id IN (...)
+GROUP BY run_id, round, param_idx
+\end{lstlisting}
+\end{minipage}\par
+All values are passed as bound parameters (\texttt{?}), not concatenated into the SQL text.
+
+\subsection{Constraint mitigations}
+
+\paragraph{Differential privacy.} Before upload, a node clips its update $\Delta = \mathbf{w}_k - \mathbf{w}$ to norm $C$ and adds Gaussian noise:
+\begin{equation}
+  \Delta \leftarrow \Delta \cdot \min\!\left(1, \frac{C}{\lVert\Delta\rVert}\right) + \mathcal{N}(0, \sigma^2 C^2 I), \qquad \mathbf{w}_k \leftarrow \mathbf{w} + \Delta.
+\end{equation}
+Clipping bounds any single node's influence; the noise multiplier $\sigma$ sets the privacy--accuracy trade-off. Settings are reported as $(C, \sigma)$; computing a formal $\varepsilon$ guarantee requires a privacy accountant, which is out of scope.
+
+\paragraph{Secure aggregation.} Every pair of nodes $(i, j)$ shares a random vector $\mathbf{m}_{ij}$ (simulating a key agreement). Node $i$ adds it and node $j$ subtracts it, so node $k$ sends $n_k\mathbf{w}_k + \sum_{j>k}\mathbf{m}_{kj} - \sum_{j<k}\mathbf{m}_{jk}$. Each individual payload is noise to the server, but every mask cancels in $\sum_k$, so the FedAvg query of the previous section returns exactly the same model. Masks are drawn at scale $10^9$ to swamp payloads of up to about $10^5$; production protocols \cite{bonawitz2017} use modular arithmetic for perfect hiding. Since every mask must cancel, masking requires all nodes to report and unrounded values, so the implementation refuses to combine it with deadlines or quantization.
+
+\paragraph{Quantization.} Weights are mapped to 8-bit integers with a shared scale, $q_j = \operatorname{round}(w_j / s)$ with $s = \max_j |w_j| / 127$, so five weights cost 9 bytes (five 1-byte values plus a 4-byte scale) instead of 40.
+
+\paragraph{Deadline-based rounds.} Each round, the server computes every node's round-trip time (model download, compute and upload) and excludes nodes slower than $\lambda$ times the median ($\lambda = 3$). A synchronous round lasts as long as its slowest node; a deadline round lasts at most until the cutoff.
+
+\subsection{Orchestration and baselines}
+
+\texttt{fl.py} implements the round of Section~\ref{sec:design} with every mitigation as an optional switch, and it accounts for all bytes and simulated time. Two baselines use the same SQL training code, so only the placement of data differs:
+\begin{itemize}
+  \item \textbf{Centralized}: all raw rows are pooled into one database and trained there. This is the accuracy upper bound, and its cost is every row shipped (40 bytes per row).
+  \item \textbf{Local-only}: each node trains alone with its own normalization and shares nothing. This is the lower bound.
+\end{itemize}
+
+\section{Experimental Setup}
+\label{sec:setup}
+
+\paragraph{Data and parameters.} The full experiments use eight nodes: seven with 200{,}000 rows and node 0 with 300, for 1{,}400{,}300 training rows in total, plus the 20{,}000-row test set. Every run uses 30 rounds, $E=5$ local steps per round and learning rate $\eta = 0.5$; the centralized and local-only baselines run the same total of 150 gradient steps.
+
+\paragraph{Experiments.} Each experiment changes exactly one setting relative to plain FedAvg on non-IID data (Table~\ref{tab:experiments}).
+
+\begin{table}[H]
+\centering
+\small
+\begin{tabularx}{\textwidth}{@{}l l X@{}}
+\toprule
+\textbf{Group} & \textbf{Run} & \textbf{Setting} \\
+\midrule
+Baselines & \texttt{centralized} & all raw data pooled and trained centrally \\
+ & \texttt{local\_only} & each node trains alone \\
+Core & \texttt{fedavg\_noniid} & FedAvg, non-IID partition (reference run) \\
+ & \texttt{fedavg\_iid} & FedAvg, IID partition \\
+Privacy & \texttt{secure\_agg} & pairwise-masked secure aggregation \\
+ & \texttt{dp\_sigma0.05}, \texttt{dp\_sigma0.2} & DP with $C = 1$, $\sigma \in \{0.05, 0.2\}$ \\
+Cost & \texttt{sampled\_20pct} & local training on a 20\% SQL block sample \\
+ & \texttt{quant\_8bit} & 8-bit quantized uploads \\
+Latency & \texttt{straggler\_sync} & node 3 has 20$\times$ slower hardware; wait for all nodes \\
+ & \texttt{straggler\_deadline} & same straggler; deadline at $3\times$ the median round-trip \\
+\bottomrule
+\end{tabularx}
+\caption{The eleven experiments.}
+\label{tab:experiments}
+\end{table}
+
+\paragraph{Metrics.} Accuracy and F1 score of the fault class on the test set. F1 is the primary metric because faults are rare: a model that always predicts ``no fault'' scores 82\% accuracy on the test set but catches no faults, and its F1 is zero. Communication is the exact count of bytes uploaded and downloaded, with 8 bytes per value. Simulated time combines measured compute time with the simulated network model, and node compute is measured CPU time of local training.
+
+\paragraph{Environment.} A single Windows laptop running Python 3.13.12, DuckDB 2.0.1, NumPy 2.5.5, pandas 3.1.1 and Matplotlib 3.11.2. All nodes and the server are simulated in one process with separate DuckDB connections. Timings depend on the machine, so the analysis focuses on ratios.
+
+\section{Results}
+\label{sec:results}
+
+Table~\ref{tab:results} gives the results of all eleven experiments, produced by a SQL query over \texttt{run\_summary}.
+
+\begin{table}[H]
+\centering
+\footnotesize
+\setlength{\tabcolsep}{4.5pt}
+\begin{tabular}{@{}lrrrrrr@{}}
+\toprule
+\textbf{Run} & \textbf{Acc.} & \textbf{F1} & \textbf{Node 0 F1} & \textbf{Bytes} & \textbf{Sim. time (ms)} & \textbf{Node compute (ms)} \\
+\midrule
+\texttt{centralized} & 0.902 & 0.708 & 0.708 & 56{,}012{,}000 & 8{,}478 & -- \\
+\texttt{local\_only} & 0.881 & 0.522 & 0.001 & 0 & 974 & 7{,}792 \\
+\midrule
+\texttt{fedavg\_noniid} & 0.902 & 0.707 & 0.707 & 22{,}208 & 2{,}633 & 8{,}709 \\
+\texttt{fedavg\_iid} & 0.902 & 0.708 & 0.708 & 22{,}208 & 2{,}530 & 8{,}230 \\
+\midrule
+\texttt{secure\_agg} & 0.902 & 0.707 & 0.707 & 22{,}208 & 2{,}473 & 7{,}714 \\
+\texttt{dp\_sigma0.05} & 0.901 & 0.705 & 0.705 & 22{,}208 & 2{,}461 & 7{,}684 \\
+\texttt{dp\_sigma0.2} & 0.902 & 0.704 & 0.704 & 22{,}208 & 2{,}453 & 7{,}675 \\
+\midrule
+\texttt{sampled\_20pct} & 0.902 & 0.707 & 0.707 & 22{,}208 & 2{,}185 & 5{,}752 \\
+\texttt{quant\_8bit} & 0.902 & 0.707 & 0.707 & 14{,}768 & 2{,}463 & 7{,}694 \\
+\midrule
+\texttt{straggler\_sync} & 0.902 & 0.707 & 0.707 & 22{,}208 & 22{,}989 & 28{,}233 \\
+\texttt{straggler\_deadline} & 0.902 & 0.708 & 0.708 & 22{,}208 & 6{,}838 & 28{,}149 \\
+\bottomrule
+\end{tabular}
+\caption{Results of all experiments (30 rounds). For \texttt{local\_only}, accuracy and F1 are means over the eight nodes. Node compute for the straggler runs includes the simulated 20$\times$ slowdown of node 3.}
+\label{tab:results}
+\end{table}
+
+\subsection{Correctness of the in-database computation}
+
+Before evaluating trade-offs, three checks confirm that the SQL implementation computes the right things (Appendix~\ref{app:screens}).
+
+\textbf{Federated normalization is exact.} The global mean and standard deviation computed by the server from the nodes' $(n, s, ss)$ alone match the values computed by pandas on the pooled raw data to every printed digit (for example, temperature 71.979 / 13.316 in the verification data), although the server never received a raw row.
+
+\textbf{The model recovers the true rule.} Table~\ref{tab:weights} compares the learned federated weights after 30 rounds with the true effect of each feature in normalized units (its coefficient in the ground-truth rule times its global standard deviation). The model ranks the features correctly, gives humidity a small weight and gives pressure, which has no effect, a weight of 0.002. The remaining gap in magnitude reflects training not yet having fully converged in 150 steps; the ranking and signs, which determine the predictions, are correct.
+
+\begin{table}[H]
+\centering
+\small
+\begin{tabular}{@{}lrr@{}}
+\toprule
+\textbf{Feature} & \textbf{True effect (normalized)} & \textbf{Learned weight (FedAvg, round 30)} \\
+\midrule
+temperature & $0.12 \times 13.167 = 1.580$ & 1.447 \\
+vibration & $1.5 \times 0.981 = 1.472$ & 1.352 \\
+humidity & $0.01 \times 14.993 = 0.150$ & 0.138 \\
+pressure & $0$ & 0.002 \\
+\bottomrule
+\end{tabular}
+\caption{Learned weights against the ground truth, which is known only because the data is synthetic.}
+\label{tab:weights}
+\end{table}
+
+\textbf{Secure aggregation is lossless.} The secure-aggregation run produced weights that differ from plain FedAvg by at most $1.98\times10^{-12}$, which is floating-point rounding. In the verification example, a node whose real payload was 150.0 sent $-1{,}162{,}332{,}151.8$, yet the masked payloads of three nodes summed to exactly the true total of 4{,}625.
+
+\subsection{RQ1: Accuracy}
+
+Federated training on non-IID nodes reaches F1 0.707 and accuracy 0.902, against 0.708 and 0.902 for centralized training. Figure~\ref{fig:f1} shows that the federated curves reach the centralized level within the first round and track it for the rest of training. Training entirely inside the database therefore gives essentially centralized accuracy.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.88\textwidth]{f1_vs_round.png}
+\caption{Test F1 per round. The centralized and IID curves coincide; non-IID FedAvg lags slightly in early rounds and converges to the same level. Node 0 trained alone stays near zero.}
+\label{fig:f1}
+\end{figure}
+
+\subsection{RQ2: Communication}
+
+FedAvg shipped 22{,}208 bytes in total: 1{,}088 bytes for federated normalization ($8$ nodes $\times$ 136 bytes) plus 21{,}120 bytes for 30 rounds ($8$ nodes $\times$ 88 bytes per round). The centralized baseline shipped all 1{,}400{,}300 rows at 40 bytes each, or 56{,}012{,}000 bytes. FL thus used about \textbf{2{,}500$\times$ less communication} (Figure~\ref{fig:bytes}). Communication in FL depends on the model size, the number of nodes and the number of rounds, not on the data volume, so the gap grows as nodes collect more data.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.85\textwidth]{fig_bytes.png}
+\caption{Total bytes shipped (log scale).}
+\label{fig:bytes}
+\end{figure}
+
+\subsection{RQ3: Knowledge transfer}
+
+Node 0 has 300 readings and a fault rate of 0.7\%, about two faults. Trained alone, its model never learns to recognise a fault and scores \textbf{F1 0.001} on the test set. Through federation it receives the global model and scores \textbf{F1 0.707}. Averaged over all eight nodes, local-only training reaches F1 0.522, against 0.707 for FL: every node gains from the others' experience, and the data-poor node gains most.
+
+\subsection{RQ4: Heterogeneity}
+
+On the non-IID partition, FedAvg lagged the IID partition in early rounds (F1 0.702 against 0.716 after round 1, and 0.693 against 0.702 after round 3) and closed the gap by round 30 (0.707 against 0.708). The effect is small in this setting, because although the input ranges differ across nodes, the fault mechanism is the same everywhere and the model is convex. Section~\ref{sec:limits} discusses a harder test.
+
+\subsection{RQ5: Privacy}
+
+Secure aggregation produced the same F1 (0.707) as plain FedAvg at \emph{no accuracy cost}, since it changes only what the server can see, not what it computes. Differential privacy cost a small, monotonic amount of accuracy: F1 fell from 0.707 to 0.705 with $\sigma = 0.05$ and to 0.704 with $\sigma = 0.2$.
+
+\subsection{RQ6: Computational cost}
+
+Training on a 20\% SQL block sample reduced total node compute from 8{,}709\,ms to 5{,}752\,ms (\textbf{34\% less}, a mean of 24\,ms against 36\,ms per node per round), with unchanged F1 (0.707). Compute fell by less than 80\% because each query also has fixed costs, such as parsing and planning, that do not shrink with the sample. Quantization reduced communication from 22{,}208 to 14{,}768 bytes (\textbf{33\% less}) with unchanged F1; only uploads are quantized, so downloads and the normalization exchange are unaffected. Figure~\ref{fig:constraints}(b) shows the compute reduction.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.95\textwidth]{fig_constraints.png}
+\caption{(a) Mean simulated round time with one 20$\times$-slower node, with and without a deadline. (b) Mean node compute per round with full scans and with 20\% block sampling.}
+\label{fig:constraints}
+\end{figure}
+
+\subsection{RQ7: Latency}
+
+With node 3 on 20$\times$ slower hardware, synchronous rounds waited for it every time, and the 30 rounds took 22{,}989\,ms of simulated time. With a deadline at three times the median round-trip, the server excluded node 3 in all 30 rounds and stopped waiting, reducing the total to 6{,}838\,ms, \textbf{3.4$\times$ faster} (a mean of 227\,ms against 765\,ms per round, Figure~\ref{fig:constraints}(a)), with F1 unchanged at 0.708. Accuracy did not suffer here because node 3's operating regime lies between its neighbours', so the remaining nodes covered what it knew.
+
+\section{Discussion}
+\label{sec:discussion}
+
+\subsection{Trade-offs between the constraints}
+
+Table~\ref{tab:tradeoffs} summarizes how each mitigation moved the measured quantities. No single technique improves every dimension, so a deployment chooses mitigations according to which constraint matters most.
+
+\begin{table}[H]
+\centering
+\small
+\begin{tabularx}{\textwidth}{@{}l l X@{}}
+\toprule
+\textbf{Mitigation} & \textbf{Constraint} & \textbf{Measured effect} \\
+\midrule
+Federated learning itself & privacy, cost, latency & raw data stays local; 2{,}500$\times$ fewer bytes; F1 $-0.001$ \\
+Secure aggregation & privacy & server sees no individual update; F1 unchanged; needs all nodes \\
+DP noise & privacy & F1 $-0.002$ to $-0.003$; cost grows with $\sigma$ \\
+SQL block sampling & compute & node compute $-34\%$; F1 unchanged \\
+8-bit quantization & cost, latency & bytes $-33\%$; F1 unchanged \\
+Deadline rounds & latency & rounds 3.4$\times$ faster; F1 unchanged here, but a dropped node's knowledge is lost \\
+\bottomrule
+\end{tabularx}
+\caption{Effect of each mitigation, relative to plain non-IID FedAvg (or to centralized training, for FL itself).}
+\label{tab:tradeoffs}
+\end{table}
+
+Two mitigations also conflict with each other: secure aggregation by pairwise masking requires every node's masked update to cancel, so it cannot be combined with dropping stragglers or with rounding the masked values. Production secure-aggregation protocols handle dropouts with secret sharing \cite{bonawitz2017}.
+
+\subsection{Why the database is a good place for this}
+
+Running FL inside the database brought several benefits beyond avoiding data export. Mergeable aggregates made federated normalization exact with only nine numbers per node. Views gave normalization without duplicating data. Block sampling, a database feature, provided a direct way to reduce training cost. On the server, the long-format schema made FedAvg a one-line aggregate and turned the whole federated process into queryable data: questions such as which node slowed each round, which nodes the deadline dropped, or how the model evolved round by round are each a single SQL query (Appendix~\ref{app:screens}).
+
+\subsection{Limitations}
+\label{sec:limits}
+
+\begin{itemize}
+  \item \textbf{Synthetic data.} The data is generated, which makes correctness verifiable but means the results do not yet reflect a real deployment. The AI4I 2020 predictive-maintenance dataset \cite{matzka2020} is a natural next step and requires replacing only the data module.
+  \item \textbf{Mild heterogeneity.} All nodes share one fault mechanism, so the non-IID test differs from IID only in input ranges. A stronger test would give nodes different fault rules.
+  \item \textbf{Simple model.} Logistic regression keeps the gradient a plain SQL aggregate. Deep models would require Python-side training or substantial SQL machinery.
+  \item \textbf{Simulated network and nodes.} All nodes run in one process on one machine, and network time is modelled from bandwidth and delay rather than measured.
+  \item \textbf{Simplified privacy.} DP is reported as $(C,\sigma)$ without a formal $\varepsilon$, and secure aggregation simulates key agreement with shared seeds and real-valued masks rather than cryptography.
+  \item \textbf{Straggler scenario.} The dropped node's knowledge was covered by its neighbours; dropping a node with a unique regime would cost accuracy.
+\end{itemize}
+
+\subsection{Future work}
+
+\begin{itemize}
+  \item Evaluate on the AI4I 2020 dataset, partitioning machines across nodes by product type.
+  \item Construct stronger non-IID partitions (different fault rules or label skew per node) and compare FedAvg with heterogeneity-aware methods such as FedProx \cite{li2020}.
+  \item Drop a node holding a unique regime under the deadline to quantify the latency--accuracy trade-off, and add partial participation.
+  \item Add a privacy accountant to report formal $(\varepsilon, \delta)$ guarantees, and use dropout-tolerant secure aggregation.
+  \item Use the global model for approximate query answering inside the database, linking back to the project's origins in approximate query processing.
+\end{itemize}
+
+\section{Conclusion}
+
+This project built a federated learning system whose computation runs inside databases. Each edge node trains with one SQL aggregate query per gradient step on data that never leaves its DuckDB database, and the server performs federated normalization and FedAvg as SQL \texttt{GROUP BY} queries while recording every update and model version in relational tables. On eight non-IID nodes, the federated model matched centralized accuracy (F1 0.707 against 0.708) with about 2{,}500$\times$ less communication, and it raised a data-poor node from F1 0.001 to 0.707. For the three constraints, secure aggregation provided privacy at no accuracy cost and DP at a small one; SQL block sampling and quantization cut compute and communication by about a third; and deadline-based rounds made training 3.4$\times$ faster in the presence of a straggler. The results show that the database can serve not just as storage for federated learning but as its computation engine and its record of everything that happened.
+
+\begin{thebibliography}{99}
+\small
+
+\bibitem{mcmahan2017}
+H.~B. McMahan, E.~Moore, D.~Ramage, S.~Hampson, and B.~Ag\"uera y Arcas.
+\newblock Communication-efficient learning of deep networks from decentralized data.
+\newblock In \emph{Proc.\ AISTATS}, 2017.
+
+\bibitem{kairouz2021}
+P.~Kairouz, H.~B. McMahan, et~al.
+\newblock Advances and open problems in federated learning.
+\newblock \emph{Foundations and Trends in Machine Learning}, 14(1--2):1--210, 2021.
+
+\bibitem{zhao2018}
+Y.~Zhao, M.~Li, L.~Lai, N.~Suda, D.~Civin, and V.~Chandra.
+\newblock Federated learning with non-IID data.
+\newblock \emph{arXiv:1806.00582}, 2018.
+
+\bibitem{li2020}
+T.~Li, A.~K. Sahu, M.~Zaheer, M.~Sanjabi, A.~Talwalkar, and V.~Smith.
+\newblock Federated optimization in heterogeneous networks.
+\newblock In \emph{Proc.\ MLSys}, 2020.
+
+\bibitem{feng2012}
+X.~Feng, A.~Kumar, B.~Recht, and C.~R\'e.
+\newblock Towards a unified architecture for in-RDBMS analytics.
+\newblock In \emph{Proc.\ ACM SIGMOD}, 2012.
+
+\bibitem{hellerstein2012}
+J.~M. Hellerstein, C.~R\'e, F.~Schoppmann, et~al.
+\newblock The MADlib analytics library, or MAD skills, the SQL.
+\newblock \emph{Proc.\ VLDB Endowment}, 5(12), 2012.
+
+\bibitem{raasveldt2019}
+M.~Raasveldt and H.~M\"uhleisen.
+\newblock DuckDB: an embeddable analytical database.
+\newblock In \emph{Proc.\ ACM SIGMOD}, 2019.
+
+\bibitem{dwork2014}
+C.~Dwork and A.~Roth.
+\newblock The algorithmic foundations of differential privacy.
+\newblock \emph{Foundations and Trends in Theoretical Computer Science}, 9(3--4), 2014.
+
+\bibitem{abadi2016}
+M.~Abadi, A.~Chu, I.~Goodfellow, H.~B. McMahan, I.~Mironov, K.~Talwar, and L.~Zhang.
+\newblock Deep learning with differential privacy.
+\newblock In \emph{Proc.\ ACM CCS}, 2016.
+
+\bibitem{geyer2017}
+R.~C. Geyer, T.~Klein, and M.~Nabi.
+\newblock Differentially private federated learning: a client level perspective.
+\newblock \emph{arXiv:1712.07557}, 2017.
+
+\bibitem{bonawitz2017}
+K.~Bonawitz, V.~Ivanov, B.~Kreuter, A.~Marcedone, H.~B. McMahan, S.~Patel, D.~Ramage, A.~Segal, and K.~Seth.
+\newblock Practical secure aggregation for privacy-preserving machine learning.
+\newblock In \emph{Proc.\ ACM CCS}, 2017.
+
+\bibitem{konecny2016}
+J.~Kone\v{c}n\'y, H.~B. McMahan, F.~X. Yu, P.~Richt\'arik, A.~T. Suresh, and D.~Bacon.
+\newblock Federated learning: strategies for improving communication efficiency.
+\newblock \emph{arXiv:1610.05492}, 2016.
+
+\bibitem{matzka2020}
+S.~Matzka.
+\newblock Explainable artificial intelligence for predictive maintenance applications.
+\newblock In \emph{Proc.\ Third International Conference on Artificial Intelligence for Industries (AI4I)}, 2020.
+
+\end{thebibliography}
+
+\clearpage
+\appendix
+\section{Verification Outputs}
+\label{app:screens}
+
+Each module was verified with a dedicated script before the full experiments. The screenshots below show their outputs; every value is reproducible because all randomness is seeded.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.62\textwidth]{verify_setup.png}
+\caption{Environment check (\texttt{verify\_setup.py}): table loading, named parameters, views, aggregate maths, SQL sampling and on-disk databases. The sampling check returns 0 rows from a 10{,}000-row table, illustrating why small tables fall back to Bernoulli sampling.}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.72\textwidth]{check_data.png}
+\caption{Step 1, data generation (\texttt{check\_data.py}): non-IID node statistics, IID fault rates and the test set.}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.95\textwidth]{check_sqlgen_1.png}
+\caption{Step 2, SQL generation (\texttt{check\_sqlgen.py}), part 1: the statistics query and its result, the normalization view and the gradient query.}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.95\textwidth]{check_sqlgen_2.png}
+\caption{Step 2, part 2: training a single node by repeated SQL gradient queries (loss falls from 0.693 to 0.197 over 200 steps) and the evaluation query.}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.75\textwidth]{check_node.png}
+\caption{Step 3, edge node (\texttt{check\_node.py}): the node's statistics, local training, the objects in its database and the cost of sending weights against raw data.}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.75\textwidth]{check_server.png}
+\caption{Step 4, server (\texttt{check\_server.py}): federated normalization matching pooled pandas values exactly, one hand-run FedAvg round (F1 0.303 to 0.704) and the server's tables.}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.75\textwidth]{check_privacy.png}
+\caption{Step 5, constraint tools (\texttt{check\_privacy.py}): DP clipping and noise, secure-aggregation masks cancelling in the sum, and 8-bit quantization.}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.75\textwidth]{check_fl.png}
+\caption{Step 6, federated loop (\texttt{check\_fl.py}): ten rounds of FedAvg, the two baselines and secure aggregation on the verification data.}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.85\textwidth]{run.png}
+\caption{Step 7, full experiment suite (\texttt{run.py}).}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.7\textwidth]{09a_tables.png}
+\caption{Querying the server database with the DuckDB CLI: the server's tables and the summary of all runs.}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.95\textwidth]{09b_09c_tables.png}
+\caption{Querying the server database: the global model's version history for the first five rounds, and the rounds in which the deadline dropped each node (node 3 in all 30).}
+\end{figure}
+
+\end{document}
